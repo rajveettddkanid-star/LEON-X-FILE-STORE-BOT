@@ -34,10 +34,10 @@ import uvicorn
 #  CONFIG
 # ============================================================
 BOT_TOKEN        = "7509195215:AAEfC5IApcratL_IaBZ0IwT0yv08p-fx67A"
-ADMIN_IDS        = [7422190601]              # your telegram id(s)
+ADMIN_IDS        = [8970077719]              # your telegram id(s)
 UPI_ID           = "yourupi@payu"
 UPI_NAME         = "Premium Store"
-SUPPORT_CONTACT  = "@yourhandle"            # without @ is fine too
+SUPPORT_CONTACT  = "@LEON_KING01"            # without @ is fine too
 
 PLANS = {
     "1m":  {"label": "1 Month Premium",   "price": 149,  "days": 30},
