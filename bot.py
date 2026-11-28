@@ -15,7 +15,7 @@ from telegram.ext import (
 )
 
 # ---------- Configuration ----------
-BOT_TOKEN = os.environ["9031896332:AAHWSXKG1pKh6LPby8lhBtaRVnv9TX0O4IQ"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("8970077719", "").split(",") if x.strip()}
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data")).resolve()
 DB_PATH = DATA_DIR / "hosting.sqlite3"
