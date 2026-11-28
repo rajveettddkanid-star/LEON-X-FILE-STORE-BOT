@@ -41,7 +41,7 @@ from telegram.ext import (
 
 def _load_token() -> str:
     # 1) Prefer the environment variable (useful for hosted deployments).
-    token = os.environ.get("9299848557:AAHbF6yUDiCW6UzHMfzMkqUgikFQLatF79Q", "").strip()
+    token = os.environ.get("9004447381:AAFiZ-STBQ0vZ8Ej7cDRQhnxsKRUmzKFTwk", "").strip()
     if token:
         return token
 
