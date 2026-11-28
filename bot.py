@@ -1,519 +1,613 @@
-[K]
-# ============================================================
-#  PREMIUM STORE — Single-file bot + admin panel
-#  Stack: aiogram 3 + FastAPI + SQLite + Tailwind
-#  Payment: Manual UPI (PayU ID) — admin approves screenshot
-#  Keys: NEXON-XXXX-XXXX-XXXX
-# ============================================================
+#REHAN PRMIUIM BOT SRC
+
+from __future__ import annotations
 
 import asyncio
+import html
+import json
+import logging
 import os
-import sqlite3
+import random
+import re
+import secrets
 import string
-import secrets as pysecrets
 import time
-from typing import Optional
+from datetime import datetime, timedelta
 
-# ---------- Telegram ----------
-from aiogram import Bot, Dispatcher, F
-from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
+import aiosqlite
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
 )
-from aiogram.filters import CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.request import HTTPXRequest
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
 
-# ---------- Web ----------
-from fastapi import FastAPI, Request, Form, Depends, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.templating import Jinja2Templates
-import uvicorn
 
-# ============================================================
-#  CONFIG
-# ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_IDS = [
-    int(item.strip())
-    for item in os.getenv("8970077719", "8970077719").split(",")
-    if item.strip().isdigit()
-]
-UPI_ID = os.getenv("UPI_ID", "yourupi@payu")
-UPI_NAME = os.getenv("UPI_NAME", "Premium Store")
-SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@LEON_KING01")
+def _load_token() -> str:
+    # 1) Prefer the environment variable (useful for hosted deployments).
+    token = os.environ.get("9299848557:AAHbF6yUDiCW6UzHMfzMkqUgikFQLatF79Q", "").strip()
+    if token:
+        return token
 
-PLANS = {
-    "1m":  {"label": "1 Month Premium",   "price": 149,  "days": 30},
-    "3m":  {"label": "3 Months Premium",  "price": 399,  "days": 90},
-    "12m": {"label": "12 Months Premium", "price": 1199, "days": 365},
-}
-
-KEY_PREFIX     = "NEXON"
-DB_PATH        = "store.db"
-SHOTS_DIR      = "shots"
-ADMIN_HOST = os.getenv("HOST", "0.0.0.0")
-ADMIN_PORT = int(os.getenv("PORT", "8000"))
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
-
-os.makedirs(SHOTS_DIR, exist_ok=True)
-
-# ============================================================
-#  DATABASE
-# ============================================================
-def conn():
-    c = sqlite3.connect(DB_PATH)
-    c.row_factory = sqlite3.Row
-    return c
-
-def init_db():
-    with conn() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            tg_id INTEGER PRIMARY KEY,
-            username TEXT,
-            joined INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tg_id INTEGER,
-            plan TEXT,
-            price INTEGER,
-            screenshot TEXT,
-            status TEXT DEFAULT 'pending',
-            created INTEGER,
-            note TEXT
-        );
-        CREATE TABLE IF NOT EXISTS keys (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            key TEXT UNIQUE,
-            plan TEXT,
-            days INTEGER,
-            issued_to INTEGER,
-            order_id INTEGER,
-            issued INTEGER,
-            expires INTEGER,
-            revoked INTEGER DEFAULT 0
-        );
-        """)
-
-def db_add_user(tg_id, username):
-    with conn() as c:
-        c.execute("INSERT OR IGNORE INTO users(tg_id,username,joined) VALUES(?,?,?)",
-                  (tg_id, username, int(time.time())))
-
-def db_create_order(tg_id, plan, price, screenshot):
-    with conn() as c:
-        cur = c.execute(
-            "INSERT INTO orders(tg_id,plan,price,screenshot,created) VALUES(?,?,?,?,?)",
-            (tg_id, plan, price, screenshot, int(time.time())))
-        return cur.lastrowid
-
-def db_get_order(oid):
-    with conn() as c:
-        return c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
-
-def db_list_orders(status: Optional[str] = None):
-    with conn() as c:
-        if status:
-            return c.execute("SELECT * FROM orders WHERE status=? ORDER BY id DESC", (status,)).fetchall()
-        return c.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 200").fetchall()
-
-def db_update_order(oid, status, note=None):
-    with conn() as c:
-        c.execute("UPDATE orders SET status=?, note=? WHERE id=?", (status, note, oid))
-
-def db_insert_key(key, plan, days, issued_to, order_id):
-    now = int(time.time())
-    exp = now + days * 86400
-    with conn() as c:
-        c.execute("""INSERT INTO keys(key,plan,days,issued_to,order_id,issued,expires)
-                     VALUES(?,?,?,?,?,?,?)""",
-                  (key, plan, days, issued_to, order_id, now, exp))
-
-def db_list_keys():
-    with conn() as c:
-        return c.execute("SELECT * FROM keys ORDER BY id DESC LIMIT 300").fetchall()
-
-def db_revoke_key(kid):
-    with conn() as c:
-        c.execute("UPDATE keys SET revoked=1 WHERE id=?", (kid,))
-
-def db_stats():
-    with conn() as c:
-        p   = c.execute("SELECT COUNT(*) FROM orders WHERE status='pending'").fetchone()[0]
-        a   = c.execute("SELECT COUNT(*) FROM orders WHERE status='approved'").fetchone()[0]
-        r   = c.execute("SELECT COUNT(*) FROM orders WHERE status='rejected'").fetchone()[0]
-        rev = c.execute("SELECT COALESCE(SUM(price),0) FROM orders WHERE status='approved'").fetchone()[0]
-        return {"pending": p, "approved": a, "rejected": r, "revenue": rev}
-
-# ============================================================
-#  KEY GENERATOR
-# ============================================================
-_ALPHABET = string.ascii_uppercase + string.digits
-
-def _block(n=4):
-    return "".join(pysecrets.choice(_ALPHABET) for _ in range(n))
-
-def new_key():
-    return f"{KEY_PREFIX}-{_block()}-{_block()}-{_block()}"
-
-# ============================================================
-#  TELEGRAM BOT
-# ============================================================
-bot = Bot(BOT_TOKEN)
-dp  = Dispatcher()
-
-class Flow(StatesGroup):
-    waiting_screenshot = State()
-
-def main_menu():
-    kb = []
-    for code, p in PLANS.items():
-        kb.append([InlineKeyboardButton(
-            text=f"{p['label']} — ₹{p['price']}",
-            callback_data=f"plan:{code}")])
-    kb.append([InlineKeyboardButton(
-        text="📞 Support",
-        url=f"https://t.me/{SUPPORT_CONTACT.lstrip('@')}")])
-    return InlineKeyboardMarkup(inline_keyboard=kb)
-
-@dp.message(CommandStart())
-async def cmd_start(m: Message):
-    db_add_user(m.from_user.id, m.from_user.username or "")
-    await m.answer(
-        "👋 Welcome to <b>Premium Store</b>\n\n"
-        "Pick a plan below to get your access key instantly after payment verification.",
-        reply_markup=main_menu(), parse_mode="HTML")
-
-@dp.callback_query(F.data.startswith("plan:"))
-async def pick_plan(cb: CallbackQuery, state: FSMContext):
-    code = cb.data.split(":")[1]
-    p = PLANS[code]
-    await state.update_data(plan=code)
-    await state.set_state(Flow.waiting_screenshot)
-    await cb.message.edit_text(
-        f"🧾 <b>{p['label']}</b>\n"
-        f"Amount: <b>₹{p['price']}</b>\n\n"
-        f"Pay to UPI:\n<code>{UPI_ID}</code>\nName: {UPI_NAME}\n\n"
-        f"After paying, <b>send the payment screenshot here</b> as a photo.",
-        parse_mode="HTML")
-
-@dp.message(Flow.waiting_screenshot, F.photo)
-async def got_shot(m: Message, state: FSMContext):
-    data = await state.get_data()
-    plan = data.get("plan")
-    p = PLANS[plan]
-    file = await bot.get_file(m.photo[-1].file_id)
-    path = f"{SHOTS_DIR}/{m.from_user.id}_{int(time.time())}.jpg"
-    await bot.download_file(file.file_path, path)
-
-    oid = db_create_order(m.from_user.id, plan, p["price"], path)
-    await state.clear()
-
-    await m.answer("✅ Screenshot received. Awaiting admin verification — you'll get your key here shortly.")
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Approve", callback_data=f"ap:{oid}"),
-        InlineKeyboardButton(text="❌ Reject",  callback_data=f"rj:{oid}"),
-    ]])
-    for admin in ADMIN_IDS:
+    # 2) Read token.txt from the same folder as this Python file.
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    token_file = os.path.join(script_dir, "token.txt")
+    if os.path.isfile(token_file):
         try:
-            await bot.send_photo(
-                admin, FSInputFile(path),
-                caption=(f"🆕 Order #{oid}\n"
-                         f"User: <code>{m.from_user.id}</code> (@{m.from_user.username})\n"
-                         f"Plan: {p['label']} — ₹{p['price']}"),
-                reply_markup=kb, parse_mode="HTML")
-        except Exception as e:
-            print("admin notify fail:", e)
+            with open(token_file, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+            if token:
+                return token
+        except OSError as exc:
+            raise RuntimeError(f"Could not read token.txt: {exc}") from exc
 
-@dp.message(Flow.waiting_screenshot)
-async def need_photo(m: Message):
-    await m.answer("Please send a <b>photo</b> of your payment screenshot.", parse_mode="HTML")
-
-async def deliver(order_id: int, approve: bool = True):
-    o = db_get_order(order_id)
-    if not o or o["status"] != "pending":
-        return
-    if not approve:
-        db_update_order(order_id, "rejected", "Payment not verified")
-        try:
-            await bot.send_message(o["tg_id"],
-                "❌ Your payment could not be verified. Contact support.")
-        except Exception:
-            pass
-        return
-    p = PLANS[o["plan"]]
-    key = new_key()
-    db_insert_key(key, o["plan"], p["days"], o["tg_id"], order_id)
-    db_update_order(order_id, "approved", key)
-    await bot.send_message(
-        o["tg_id"],
-        f"🎉 <b>Payment verified!</b>\n\n"
-        f"Your key:\n<code>{key}</code>\n\n"
-        f"Plan: {p['label']} ({p['days']} days)\n"
-        f"Redeem it in the premium portal. Enjoy!",
-        parse_mode="HTML")
-
-@dp.callback_query(F.data.startswith(("ap:", "rj:")))
-async def admin_action(cb: CallbackQuery):
-    if cb.from_user.id not in ADMIN_IDS:
-        return await cb.answer("Not allowed", show_alert=True)
-    act, oid = cb.data.split(":")
-    await deliver(int(oid), approve=(act == "ap"))
+    # 3) Interactive Termux fallback. Save it so it is not requested next time.
     try:
-        await cb.message.edit_caption(
-            caption=(cb.message.caption or "") +
-                    f"\n\n— {'✅ Approved' if act == 'ap' else '❌ Rejected'}")
-    except Exception:
-        pass
-    await cb.answer("Done")
+        token ="9004447381:AAHqaW7Ff9rPSzuAAAlJQLR-hMlgaV165qA"
+    except (EOFError, KeyboardInterrupt):
+        token = ""
 
-# ============================================================
-#  ADMIN WEB PANEL
-# ============================================================
-app = FastAPI(title="Premium Admin")
-security = HTTPBasic()
+    if token:
+        try:
+            with open(token_file, "w", encoding="utf-8") as f:
+                f.write(token + "\n")
+            try:
+                os.chmod(token_file, 0o600)
+            except OSError:
+                pass
+            return token
+        except OSError as exc:
+            raise RuntimeError(
+                f"Token mila, lekin token.txt save nahi hua: {exc}. "
+                "BOT_TOKEN environment variable set karke run karo."
+            ) from exc
 
-ADMIN_HTML = r"""
-<!doctype html>
-<html lang="en" class="dark">
-<head>
-<meta charset="utf-8">
-<title>Premium Admin</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<script>tailwind.config = { darkMode: 'class' }</script>
-</head>
-<body class="bg-black text-zinc-100 min-h-screen">
-
-<header class="border-b border-zinc-800 bg-zinc-950/80 backdrop-blur sticky top-0 z-10">
-  <div class="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-fuchsia-500"></div>
-      <div>
-        <h1 class="font-semibold text-lg">Premium Admin</h1>
-        <p class="text-xs text-zinc-500">Manual payment verification</p>
-      </div>
-    </div>
-    <div class="text-xs text-zinc-500">Nexon keys · PayU UPI</div>
-  </div>
-</header>
-
-<main class="max-w-7xl mx-auto px-6 py-8 space-y-8">
-
-  <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
-    <div class="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-      <p class="text-xs text-zinc-500 uppercase">Pending</p>
-      <p class="text-3xl font-bold text-amber-400 mt-1">{{ stats.pending }}</p>
-    </div>
-    <div class="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-      <p class="text-xs text-zinc-500 uppercase">Approved</p>
-      <p class="text-3xl font-bold text-emerald-400 mt-1">{{ stats.approved }}</p>
-    </div>
-    <div class="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-      <p class="text-xs text-zinc-500 uppercase">Rejected</p>
-      <p class="text-3xl font-bold text-rose-400 mt-1">{{ stats.rejected }}</p>
-    </div>
-    <div class="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-      <p class="text-xs text-zinc-500 uppercase">Revenue</p>
-      <p class="text-3xl font-bold text-indigo-400 mt-1">₹{{ stats.revenue }}</p>
-    </div>
-  </section>
-
-  <section class="bg-zinc-900 border border-zinc-800 rounded-2xl p-6">
-    <h2 class="font-semibold mb-4">Generate Keys</h2>
-    <form action="/genkey" method="post" class="flex flex-wrap gap-3 items-end">
-      <div>
-        <label class="text-xs text-zinc-500 block mb-1">Plan</label>
-        <select name="plan" class="bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm">
-          {% for code, p in plans.items() %}
-          <option value="{{ code }}">{{ p.label }}</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div>
-        <label class="text-xs text-zinc-500 block mb-1">Count</label>
-        <input type="number" name="count" value="1" min="1" max="50"
-               class="bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm w-24">
-      </div>
-      <button class="bg-indigo-600 hover:bg-indigo-500 transition px-4 py-2 rounded-lg text-sm font-medium">
-        Generate
-      </button>
-    </form>
-  </section>
-
-  <section class="bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden">
-    <div class="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
-      <h2 class="font-semibold">Orders</h2>
-      <span class="text-xs text-zinc-500">Latest 200</span>
-    </div>
-    <div class="overflow-x-auto">
-      <table class="w-full text-sm">
-        <thead class="bg-zinc-950/50 text-zinc-500 text-xs uppercase">
-          <tr>
-            <th class="text-left px-6 py-3">#</th>
-            <th class="text-left px-6 py-3">User</th>
-            <th class="text-left px-6 py-3">Plan</th>
-            <th class="text-left px-6 py-3">Amount</th>
-            <th class="text-left px-6 py-3">Status</th>
-            <th class="text-left px-6 py-3">Key</th>
-            <th class="text-right px-6 py-3">Actions</th>
-          </tr>
-        </thead>
-        <tbody class="divide-y divide-zinc-800">
-          {% for o in orders %}
-          <tr class="hover:bg-zinc-800/30">
-            <td class="px-6 py-4 text-zinc-500">#{{ o.id }}</td>
-            <td class="px-6 py-4"><code class="text-xs">{{ o.tg_id }}</code></td>
-            <td class="px-6 py-4">{{ plans[o.plan].label }}</td>
-            <td class="px-6 py-4">₹{{ o.price }}</td>
-            <td class="px-6 py-4">
-              {% if o.status == 'pending' %}
-                <span class="px-2 py-1 rounded-full bg-amber-500/10 text-amber-400 text-xs">pending</span>
-              {% elif o.status == 'approved' %}
-                <span class="px-2 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-xs">approved</span>
-              {% else %}
-                <span class="px-2 py-1 rounded-full bg-rose-500/10 text-rose-400 text-xs">rejected</span>
-              {% endif %}
-            </td>
-            <td class="px-6 py-4"><code class="text-xs text-indigo-300">{{ o.note or '—' }}</code></td>
-            <td class="px-6 py-4 text-right space-x-2">
-              {% if o.status == 'pending' %}
-              <form action="/approve/{{ o.id }}" method="post" class="inline">
-                <button class="bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 rounded-lg text-xs font-medium">Approve</button>
-              </form>
-              <form action="/reject/{{ o.id }}" method="post" class="inline">
-                <button class="bg-rose-600 hover:bg-rose-500 px-3 py-1.5 rounded-lg text-xs font-medium">Reject</button>
-              </form>
-              {% else %}
-              <span class="text-zinc-600 text-xs">—</span>
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden">
-    <div class="px-6 py-4 border-b border-zinc-800">
-      <h2 class="font-semibold">Issued Keys</h2>
-    </div>
-    <div class="overflow-x-auto">
-      <table class="w-full text-sm">
-        <thead class="bg-zinc-950/50 text-zinc-500 text-xs uppercase">
-          <tr>
-            <th class="text-left px-6 py-3">Key</th>
-            <th class="text-left px-6 py-3">Plan</th>
-            <th class="text-left px-6 py-3">Issued To</th>
-            <th class="text-left px-6 py-3">Expires</th>
-            <th class="text-left px-6 py-3">Status</th>
-            <th class="text-right px-6 py-3">Action</th>
-          </tr>
-        </thead>
-        <tbody class="divide-y divide-zinc-800">
-          {% for k in keys %}
-          <tr class="hover:bg-zinc-800/30">
-            <td class="px-6 py-4"><code class="text-xs text-indigo-300">{{ k.key }}</code></td>
-            <td class="px-6 py-4">{{ plans[k.plan].label }}</td>
-            <td class="px-6 py-4"><code class="text-xs">{{ k.issued_to or 'unassigned' }}</code></td>
-            <td class="px-6 py-4 text-zinc-400 text-xs">{{ k.expires }}</td>
-            <td class="px-6 py-4">
-              {% if k.revoked %}
-                <span class="px-2 py-1 rounded-full bg-rose-500/10 text-rose-400 text-xs">revoked</span>
-              {% else %}
-                <span class="px-2 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-xs">active</span>
-              {% endif %}
-            </td>
-            <td class="px-6 py-4 text-right">
-              {% if not k.revoked %}
-              <form action="/revoke/{{ k.id }}" method="post" class="inline">
-                <button class="bg-zinc-700 hover:bg-zinc-600 px-3 py-1.5 rounded-lg text-xs">Revoke</button>
-              </form>
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-</main>
-</body>
-</html>
-"""
-
-def auth(c: HTTPBasicCredentials = Depends(security)):
-    if not pysecrets.compare_digest(c.password, ADMIN_PASSWORD):
-        raise HTTPException(401, "Unauthorized")
-    return True
-
-@app.get("/", response_class=HTMLResponse)
-def home(request: Request, _=Depends(auth)):
-    html = ADMIN_HTML
-    # tiny template pass-through without Jinja2Templates file
-    from jinja2 import Template
-    tpl = Template(html)
-    return HTMLResponse(tpl.render(
-        orders=db_list_orders(),
-        keys=db_list_keys(),
-        stats=db_stats(),
-        plans=PLANS,
-    ))
-
-@app.post("/approve/{oid}")
-def approve(oid: int, _=Depends(auth)):
-    o = db_get_order(oid)
-    if o and o["status"] == "pending":
-        p = PLANS[o["plan"]]
-        key = new_key()
-        db_insert_key(key, o["plan"], p["days"], o["tg_id"], oid)
-        db_update_order(oid, "approved", key)
-    return RedirectResponse("/", status_code=303)
-
-@app.post("/reject/{oid}")
-def reject(oid: int, _=Depends(auth)):
-    db_update_order(oid, "rejected", "Rejected by admin")
-    return RedirectResponse("/", status_code=303)
-
-@app.post("/genkey")
-def genkey(plan: str = Form(...), count: int = Form(1), _=Depends(auth)):
-    p = PLANS[plan]
-    for _i in range(count):
-        db_insert_key(new_key(), plan, p["days"], 0, 0)
-    return RedirectResponse("/", status_code=303)
-
-@app.post("/revoke/{kid}")
-def revoke(kid: int, _=Depends(auth)):
-    db_revoke_key(kid)
-    return RedirectResponse("/", status_code=303)
-
-# ============================================================
-#  LAUNCH BOTH
-# ============================================================
-async def run_bot():
-    print("🤖 Bot polling...")
-    await dp.start_polling(bot)
-
-def run_admin():
-    print(f"🌐 Admin on http://{ADMIN_HOST}:{ADMIN_PORT}")
-    uvicorn.run(app, host=ADMIN_HOST, port=ADMIN_PORT, log_level="warning")
-
-async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN environment variable is missing.")
-    if not ADMIN_IDS:
-        raise RuntimeError("Set at least one numeric Telegram ID in ADMIN_IDS.")
-    if not ADMIN_PASSWORD:
-        raise RuntimeError("Set a strong ADMIN_PASSWORD environment variable.")
-    init_db()
-    await asyncio.gather(
-        run_bot(),
-        asyncio.to_thread(run_admin),
+    raise RuntimeError(
+        "Bot token nahi mila. BOT_TOKEN environment variable set karo "
+        "ya script ke folder mein token.txt banao."
     )
 
-if __name__ == "__main__":
-    asyncio.run(main())
+
+BOT_TOKEN = _load_token()
+OWNER_ID = 8970077719
+BOT_USERNAME ="@LEONx_FILES_STORE_BOT"
+BOT_VERSION = "v15.0"
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger(__name__)
+
+DEFAULT_SETTINGS = {
+    "bot_name": "",
+    "referral_reward": "5",
+    "daily_bonus": "25",
+    "premium_daily_bonus_multiplier": "2",
+    "premium_daily_bonus": "10",
+    "support_username": "@LEON_KING01",
+    "payment_username": "@LEON_KING01",
+    "force_join": "1",
+    "maintenance": "0",
+    "star_rate": "30",
+    "coin_packages": json.dumps([
+        {"coins": 100, "stars": 3},
+        {"coins": 500, "stars": 15},
+        {"coins": 1000, "stars": 28},
+        {"coins": 2500, "stars": 65},
+        {"coins": 5000, "stars": 120},
+    ]),
+    "premium_pricing": json.dumps([
+        {"days": 7, "price": 300},
+        {"days": 30, "price": 900},
+        {"days": 90, "price": 2200},
+        {"days": 0, "price": 6000},
+    ]),
+    "coin_rate_ind": "5",
+    "ind_payment_details": "Phone Pe (Send Money): 01XXXXXXXXX\nUPI (Send Money): 01XXXXXXXXX",
+    "spin_settings": json.dumps({
+        "chance_coins_low": 50,
+        "chance_coins_high": 25,
+        "chance_file": 10,
+        "chance_premium": 15,
+        "coins_low_min": 20,
+        "coins_low_max": 140,
+        "coins_high_min": 150,
+        "coins_high_max": 300,
+        "premium_days": 7,
+    }),
+    "mystery_box_pricing": json.dumps([
+        {"tier": "random", "label": "💫 Random File", "price": 100},
+        {"tier": "rare", "label": "💎 Rare File", "price": 500},
+        {"tier": "premium", "label": "👑 Premium Project", "price": 1000},
+    ]),
+    "referral_milestones": json.dumps([
+        {"count": 5, "reward": 100},
+        {"count": 10, "reward": 250},
+        {"count": 25, "reward": 700},
+        {"count": 50, "reward": 1500},
+    ]),
+    "streak_rewards": json.dumps([
+        {"days": 3, "reward": 30},
+        {"days": 7, "reward": 100},
+        {"days": 14, "reward": 250},
+        {"days": 30, "reward": 600},
+    ]),
+}
+
+FILE_TYPE_ICON = {
+    "document": "📄", "video": "🎬", "audio": "🎵", "photo": "🖼",
+    "voice": "🎙", "animation": "🎞", "video_note": "🎥",
+}
+
+USE_CUSTOM_EMOJI = False
+CUSTOM_EMOJI: dict[str, str] = {
+}
+
+DIVIDER = "───────────────────"
+
+
+_db_lock = asyncio.Lock()
+
+
+DUPLICATE_COOLDOWN_SECONDS = 0.6
+FLOOD_WINDOW_SECONDS = 3.0
+FLOOD_MAX_ACTIONS = 12
+
+_last_action_by_key: dict[tuple[int, str], float] = {}
+_recent_action_times: dict[int, list[float]] = {}
+
+_user_action_locks: dict[int, asyncio.Lock] = {}
+_user_action_locks_guard = asyncio.Lock()
+
+
+async def get_user_action_lock(user_id: int) -> asyncio.Lock:
+    async with _user_action_locks_guard:
+        lock = _user_action_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _user_action_locks[user_id] = lock
+        return lock
+
+
+async def group_restriction_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat is None or chat.type == "private":
+        return
+
+    if update.callback_query:
+        is_bot_trigger = True
+    else:
+        msg = update.message
+        if msg is None or not msg.text:
+            return
+        is_bot_trigger = msg.text.startswith("/") or msg.text in TEXT_ROUTES
+
+    if not is_bot_trigger:
+        return
+
+    try:
+        await update.effective_message.reply_text("📩 Please Use this bot in Bot DM.")
+    except TelegramError:
+        pass
+    raise ApplicationHandlerStop
+
+
+async def flood_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user is None:
+        return
+
+    if update.callback_query:
+        action_id = update.callback_query.data or ""
+    elif update.message and update.message.text:
+        action_id = update.message.text
+    else:
+        return
+
+    now = time.monotonic()
+
+    key = (user.id, action_id)
+    last_same = _last_action_by_key.get(key, 0.0)
+    _last_action_by_key[key] = now
+    if now - last_same < DUPLICATE_COOLDOWN_SECONDS:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer()
+            except TelegramError:
+                pass
+        raise ApplicationHandlerStop
+
+    history = _recent_action_times.setdefault(user.id, [])
+    history[:] = [t for t in history if now - t < FLOOD_WINDOW_SECONDS]
+    history.append(now)
+    if len(history) > FLOOD_MAX_ACTIONS:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("⏳ Please slow down a little.", show_alert=False)
+            except TelegramError:
+                pass
+        raise ApplicationHandlerStop
+
+
+class RateLimiter:
+    def __init__(self, rate: float):
+        self.interval = 1.0 / rate
+        self._lock = asyncio.Lock()
+        self._next_time = time.monotonic()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait = self._next_time - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+                now = time.monotonic()
+            self._next_time = now + self.interval
+
+
+TELEGRAM_SEND_LIMITER = RateLimiter(25)
+
+DB_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "64"))
+_db_pool: "asyncio.Queue[aiosqlite.Connection]" = None
+
+
+async def init_db_pool() -> None:
+    global _db_pool
+    _db_pool = asyncio.Queue(maxsize=DB_POOL_SIZE)
+    for _ in range(DB_POOL_SIZE):
+        conn = await aiosqlite.connect(DB_PATH)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode = WAL;")
+        await conn.execute("PRAGMA synchronous = NORMAL;")
+        await conn.execute("PRAGMA busy_timeout = 8000;")
+        await conn.execute("PRAGMA foreign_keys = ON;")
+        await _db_pool.put(conn)
+    log.info("DB connection pool ready (%d connections)", DB_POOL_SIZE)
+
+
+async def close_db_pool() -> None:
+    if _db_pool is None:
+        return
+    while not _db_pool.empty():
+        conn = await _db_pool.get()
+        await conn.close()
+
+
+class _PooledConnection:
+    """Async context manager — borrows a connection from the shared pool
+    instead of opening a new one. Drop-in replacement for
+    `aiosqlite.connect(DB_PATH)` at every call site."""
+
+    async def __aenter__(self) -> aiosqlite.Connection:
+        self.conn = await _db_pool.get()
+        return self.conn
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await _db_pool.put(self.conn)
+
+
+def db_conn() -> _PooledConnection:
+    return _PooledConnection()
+
+
+async def init_db() -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                join_date TEXT,
+                is_banned INTEGER DEFAULT 0,
+                referred_by INTEGER,
+                last_bonus_time TEXT,
+                last_seen TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS files (
+                file_pk INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_file_id TEXT NOT NULL,
+                tg_file_unique_id TEXT,
+                file_kind TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_size INTEGER DEFAULT 0,
+                description TEXT DEFAULT '',
+                price INTEGER DEFAULT 0,
+                upload_date TEXT,
+                downloads_count INTEGER DEFAULT 0,
+                uploaded_by INTEGER,
+                premium_only INTEGER DEFAULT 0,
+                is_deleted INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS wallet (
+                user_id INTEGER PRIMARY KEY,
+                coins INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                tx_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                tx_type TEXT,
+                amount INTEGER,
+                description TEXT,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS payments (
+                payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                stars INTEGER,
+                coins INTEGER,
+                screenshot_file_id TEXT,
+                status TEXT DEFAULT 'pending',
+                admin_id INTEGER,
+                reason TEXT,
+                timestamp TEXT,
+                payment_method TEXT DEFAULT 'stars',
+                amount_ind INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS redeems (
+                code TEXT PRIMARY KEY,
+                coin_reward INTEGER DEFAULT 0,
+                premium_days INTEGER DEFAULT 0,
+                usage_limit INTEGER DEFAULT 0,
+                used_count INTEGER DEFAULT 0,
+                expiry_date TEXT,
+                status TEXT DEFAULT 'active',
+                created_by INTEGER,
+                created_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS redeem_uses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT,
+                user_id INTEGER,
+                timestamp TEXT,
+                UNIQUE(code, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referrer_id INTEGER,
+                new_user_id INTEGER UNIQUE,
+                date TEXT,
+                reward INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS force_channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE,
+                chat_id INTEGER,
+                title TEXT,
+                invite_link TEXT,
+                chat_type TEXT,
+                added_date TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY,
+                added_date TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                file_pk INTEGER,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS premium (
+                user_id INTEGER PRIMARY KEY,
+                expiry_date TEXT,
+                is_lifetime INTEGER DEFAULT 0,
+                granted_by INTEGER,
+                granted_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                file_pk INTEGER,
+                price INTEGER,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS tickets (
+                ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                subject TEXT,
+                body TEXT,
+                status TEXT DEFAULT 'open',
+                admin_id INTEGER,
+                created_at TEXT,
+                closed_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_logs (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER,
+                action_text TEXT,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS file_requests (
+                request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                request_text TEXT,
+                status TEXT DEFAULT 'open',
+                timestamp TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(is_deleted);
+            CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_purchases_user_file ON purchases(user_id, file_pk);
+            CREATE INDEX IF NOT EXISTS idx_downloads_user ON downloads(user_id);
+            """
+        )
+        await db.commit()
+
+        migrations = [
+            ("files", "premium_only", "INTEGER DEFAULT 0"),
+            ("payments", "payment_method", "TEXT DEFAULT 'stars'"),
+            ("payments", "amount_ind", "INTEGER"),
+            ("redeems", "source", "TEXT DEFAULT 'admin'"),
+            ("admins", "role", "TEXT DEFAULT 'junior'"),
+            ("users", "login_streak", "INTEGER DEFAULT 0"),
+            ("users", "last_login_date", "TEXT"),
+            ("users", "referral_milestone_reached", "INTEGER DEFAULT 0"),
+            ("force_channels", "chat_type", "TEXT"),
+            ("force_channels", "invite_link", "TEXT"),
+            ("users", "spin_count_today", "INTEGER DEFAULT 0"),
+            ("users", "spin_reset_date", "TEXT"),
+            ("files", "mystery_tier", "TEXT"),
+            ("files", "featured", "INTEGER DEFAULT 0"),
+        ]
+        for table, column, coltype in migrations:
+            try:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
+                await db.commit()
+                log.info("Migrated: added %s.%s", table, column)
+            except aiosqlite.OperationalError:
+                pass
+
+        for k, v in DEFAULT_SETTINGS.items():
+            await db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
+            )
+        await db.execute(
+            "INSERT OR IGNORE INTO admins (user_id, added_date) VALUES (?, ?)",
+            (OWNER_ID, datetime.utcnow().isoformat()),
+        )
+        await db.commit()
+    log.info("Database ready at %s", DB_PATH)
+
+
+
+async def get_setting(key: str, default: str = "") -> str:
+    async with db_conn() as db:
+        cur = await db.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = await cur.fetchone()
+        return row[0] if row else default
+
+
+async def set_setting(key: str, value: str) -> None:
+    async with db_conn() as db:
+        await db.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        await db.commit()
+
+
+
+async def ensure_user(user_id: int, username: str | None, first_name: str | None,
+                       referred_by: int | None = None) -> bool:
+    """Returns True if this is a newly created user."""
+    async with db_conn() as db:
+        cur = await db.execute("SELECT user_id FROM users WHERE user_id=?", (user_id,))
+        exists = await cur.fetchone()
+        now = datetime.utcnow().isoformat()
+        if exists:
+            await db.execute(
+                "UPDATE users SET username=?, first_name=?, last_seen=? WHERE user_id=?",
+                (username, first_name, now, user_id),
+            )
+            await db.commit()
+            return False
+        await db.execute(
+            "INSERT INTO users (user_id, username, first_name, join_date, referred_by, last_seen) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, username, first_name, now, referred_by, now),
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO wallet (user_id, coins) VALUES (?, 0)", (user_id,)
+        )
+        await db.commit()
+        return True
+
+
+async def is_admin(user_id: int) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    async with db_conn() as db:
+        cur = await db.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+        return (await cur.fetchone()) is not None
+
+
+async def is_banned(user_id: int) -> bool:
+    async with db_conn() as db:
+        cur = await db.execute("SELECT is_banned FROM users WHERE user_id=?", (user_id,))
+        row = await cur.fetchone()
+        return bool(row and row[0])
+
+
+async def get_user_row(user_id: int):
+    async with db_conn() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
+        return await cur.fetchone()
+
+
+
+async def get_balance(user_id: int) -> int:
+    async with db_conn() as db:
+        cur = await db.execute("SELECT coins FROM wallet WHERE user_id=?", (user_id,))
+        row = await cur.fetchone()
+        if row is None:
+            await db.execute("INSERT OR IGNORE INTO wallet (user_id, coins) VALUES (?, 0)", (user_id,))
+            await db.commit()
+            return 0
+        return row[0]
+
+
+async def add_coins(user_id: int, amount: int, tx_type: str, description: str = "") -> int:
+    async with _db_lock:
+        async with db_conn() as db:
+            await db.execute(
+                "INSERT INTO wallet (user_id, coins) VALUES (?, 0) "
+                "ON CONFLICT(user_id) DO NOTHING", (user_id,)
+            )
+            await db.execute(
+                "UPDATE wallet SET coins = coins + ? WHERE user_id=?", (amount, user_id)
+            )
+            await db.execute(
+                "INSERT INTO transactions (user_id, tx_type, amount, description, timestamp) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, tx_type, amount, description, datetime.utcnow().isoformat()),
+            )
+            await db.commit()
+            cur = await db.execute("SELECT coins FROM wallet WHERE user_id=?", (user_id,))
+            row = await cur.fetchone()
+            return row[0]
+
+
+async def remove_coins(user_id: int, amount: int, tx_type: str, description: str = 
