@@ -36,12 +36,12 @@ import uvicorn
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = [
     int(item.strip())
-    for item in os.getenv("ADMIN_IDS", "7422190601").split(",")
+    for item in os.getenv("8970077719", "8970077719").split(",")
     if item.strip().isdigit()
 ]
 UPI_ID = os.getenv("UPI_ID", "yourupi@payu")
 UPI_NAME = os.getenv("UPI_NAME", "Premium Store")
-SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@yourhandle")
+SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "@LEON_KING01")
 
 PLANS = {
     "1m":  {"label": "1 Month Premium",   "price": 149,  "days": 30},
