@@ -1,0 +1,13 @@
+services:
+  hosting-bot:
+    build: .
+    container_name: telegram-python-hosting-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/opt/bot/data
+      # Docker socket is required for container management.
+      # WARNING: access to this socket is effectively host-root access.
+      - /var/run/docker.sock:/var/run/docker.sock
+    security_opt:
+      - no-new-privileges:true
