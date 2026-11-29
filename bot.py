@@ -1,1234 +1,614 @@
-import logging
+#REHAN PRMIUIM BOT SRC
+
+from __future__ import annotations
+
 import asyncio
-import subprocess
+import html
+import json
+import logging
 import os
-import psutil
-import sys
+import random
 import re
+import secrets
+import string
 import time
-from datetime import datetime
-from aiogram import Bot, Dispatcher, types
-from aiogram.filters import CommandStart, Command
-from aiogram.types import FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, Message, ReplyKeyboardMarkup, KeyboardButton
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramBadRequest
-from aiohttp import ClientTimeout, ClientSession
-import backoff
+from datetime import datetime, timedelta
 
-TOKEN = "9286257137:AAEg8P3fD6K8pJPgf_d0os6hBSTISs2aPcI"
-ADMIN_ID = 8970077719
-STORAGE_DIR = "user_files"
-USERS_FILE = "bot_users.txt"
-REQUIREMENTS_DIR = "requirements"
+import aiosqlite
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.request import HTTPXRequest
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
 
-# Load existing users
-if os.path.exists(USERS_FILE):
-    with open(USERS_FILE, 'r') as f:
-        bot_users = set(int(x.strip()) for x in f.readlines() if x.strip())
-else:
-    bot_users = set()
-LOGS_DIR = "user_logs"
-USER_FILE_LIMIT = 2
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB limit
-ALERT_CPU_THRESHOLD = 200  # CPU usage alert threshold (%)
-ALERT_MEMORY_THRESHOLD = 500  # Memory usage alert threshold (MB)
 
-# Create directories if they don't exist
-os.makedirs(REQUIREMENTS_DIR, exist_ok=True)
-os.makedirs(LOGS_DIR, exist_ok=True)
-os.makedirs(STORAGE_DIR, exist_ok=True)
+def _load_token() -> str:
+    # 1) Prefer the environment variable (useful for hosted deployments).
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if token:
+        return token
 
-logging.basicConfig(level=logging.INFO)
-
-# Configure custom session with increased timeouts
-timeout = ClientTimeout(total=300, connect=60, sock_connect=60, sock_read=60)
-bot = Bot(token=TOKEN)
-dp = Dispatcher()
-
-# Create menu buttons
-def create_menu_keyboard(is_admin=False):
-    buttons = [
-        [KeyboardButton(text="📤 Upload Script"), KeyboardButton(text="▶ Run Script")],
-        [KeyboardButton(text="⏹ Stop Script"), KeyboardButton(text="🗑 Delete Script")],
-        [KeyboardButton(text="📄 View Logs"), KeyboardButton(text="📝 Edit Script")],
-        [KeyboardButton(text="📊 Stats"), KeyboardButton(text="ℹ️ Help")],
-        [KeyboardButton(text="🏓 Ping")]
-    ]
-    if is_admin:
-        buttons.append([
-            KeyboardButton(text="👑 Admin Panel")
-        ])
-    return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
-
-@backoff.on_exception(backoff.expo, (TimeoutError, ConnectionError),
-                      max_tries=3,
-                      max_time=60)
-async def send_message_with_retry(*args, **kwargs):
-    return await bot.send_message(*args, **kwargs)
-
-user_steps = {}
-user_limits = {}
-banned_users = set()
-running_processes = {}
-maintenance_mode = False
-file_last_run = {}
-user_file_limits = {}
-
-def install_requirements_from_script(script_path, max_retries=3):
-    """
-    Installs required dependencies with retry logic, using a central requirements cache
-    """
-    global_req_file = "global_requirements.txt"
-
-    # Core dependencies for the bot
-    core_packages = {'aiogram', 'aiohttp', 'backoff', 'psutil'}
-
-    # Install core packages
-    try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install"] +
-                              list(core_packages))
-    except Exception as e:
-        logging.error(f"Failed to install core dependencies: {e}")
-        raise
-
-    # Extract imports from script
-    with open(script_path, 'r') as f:
-        script_content = f.read()
-
-    # Parse imports
-    imports = re.findall(
-        r'^\s*(?:import\s+([\w\s,]+)|from\s+([\w.]+)\s+import)',
-        script_content, re.MULTILINE)
-    modules = set()
-
-    for imp in imports:
-        if imp[0]:  # direct imports
-            modules.update(m.strip() for m in imp[0].split(','))
-        if imp[1]:  # from imports
-            modules.add(imp[1].split('.')[0])
-
-    # Filter standard library
-    standard_libs = {
-        'os', 'sys', 're', 'time', 'datetime', 'logging', 'asyncio',
-        'subprocess', 'psutil'
-    }
-    modules = {m for m in modules if m not in standard_libs}
-
-    # Update global requirements
-    if modules:
+    # 2) Read token.txt from the same folder as this Python file.
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    token_file = os.path.join(script_dir, "token.txt")
+    if os.path.isfile(token_file):
         try:
-            required_packages = {"aiogram", "aiohttp", "backoff", "psutil"}
-            subprocess.check_call([sys.executable, "-m", "pip", "install"] +
-                                  list(required_packages))
-        except Exception as e:
-            logging.error(f"Failed to install core dependencies: {e}")
-            raise
+            with open(token_file, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+            if token:
+                return token
+        except OSError as exc:
+            raise RuntimeError(f"Could not read token.txt: {exc}") from exc
 
-    # Handle common package mapping
-    package_mapping = {
-        'telegram': 'python-telegram-bot',
-        'telebot': 'pyTelegramBotAPI',
-        'discord': 'discord.py',
-        'cv2': 'opencv-python'
-    }
-
+    # 3) Interactive Termux fallback. Save it so it is not requested next time.
     try:
-        with open(script_path, 'r') as f:
-            content = f.read()
-            for line in content.split('\n'):
-                if line.startswith('from') or line.startswith('import'):
-                    for old_pkg, new_pkg in package_mapping.items():
-                        if old_pkg in line:
-                            try:
-                                subprocess.check_call([
-                                    sys.executable, "-m", "pip", "uninstall",
-                                    "-y", old_pkg
-                                ])
-                                subprocess.check_call([
-                                    sys.executable, "-m", "pip", "install",
-                                    new_pkg
-                                ])
-                                print(
-                                    f"Successfully replaced {old_pkg} with {new_pkg}"
-                                )
-                            except:
-                                print(f"Failed to install {new_pkg}")
-    except Exception as e:
-        print(f"Error analyzing imports: {str(e)}")
+        token ="9004447381:AAFiZ-STBQ0vZ8Ej7cDRQhnxsKRUmzKFTwk"
+    except (EOFError, KeyboardInterrupt):
+        token = ""
 
-    # Then analyze script imports
-    with open(script_path, "r") as f:
-        script_content = f.read()
-
-    # Enhanced import pattern matching
-    imports = re.findall(
-        r'^\s*(?:import\s+([\w\s,]+)|from\s+([\w.]+)\s+import)',
-        script_content, re.MULTILINE)
-    modules = set()
-
-    # Process import statements
-    for imp in imports:
-        if imp[0]:  # direct imports
-            modules.update(m.strip() for m in imp[0].split(','))
-        if imp[1]:  # from imports
-            modules.add(imp[1].split('.')[0])
-
-    # Filter out standard library modules
-    standard_libs = {
-        'array', 'abc', 'argparse', 'asyncio', 'base64', 'binascii',
-        'calendar', 'collections', 'configparser', 'contextlib', 'copy', 'csv',
-        'datetime', 'decimal', 'enum', 'errno', 'functools', 'getpass', 'glob',
-        'gzip', 'hashlib', 'hmac', 'html', 'http', 'imaplib', 'importlib',
-        'io', 'itertools', 'json', 'logging', 'math', 'mimetypes',
-        'multiprocessing', 'operator', 'os', 'pathlib', 'pickle', 'pkgutil',
-        'platform', 'pprint', 'random', 're', 'shutil', 'signal', 'socket',
-        'sqlite3', 'ssl', 'stat', 'string', 'struct', 'subprocess', 'sys',
-        'tempfile', 'threading', 'time', 'types', 'typing', 'unittest',
-        'urllib', 'uuid', 'warnings', 'weakref', 'xml', 'zipfile'
-    }
-    modules = {m for m in modules if m not in standard_libs}
-
-    # Install each module with pip
-    for module in modules:
+    if token:
         try:
-            # Try installing the exact module name
-            subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", module])
-        except subprocess.CalledProcessError:
+            with open(token_file, "w", encoding="utf-8") as f:
+                f.write(token + "\n")
             try:
-                # If failed, try some common package name variations
-                variations = [
-                    module,
-                    module.replace('_', '-'), 'python-' + module, 'py' + module
-                ]
-                for variant in variations:
-                    try:
-                        subprocess.check_call(
-                            [sys.executable, "-m", "pip", "install", variant])
-                        break
-                    except subprocess.CalledProcessError:
-                        continue
-            except:
-                print(f"Warning: Failed to install {module}")
+                os.chmod(token_file, 0o600)
+            except OSError:
+                pass
+            return token
+        except OSError as exc:
+            raise RuntimeError(
+                f"Token mila, lekin token.txt save nahi hua: {exc}. "
+                "BOT_TOKEN environment variable set karke run karo."
+            ) from exc
 
-# Global start time for bot uptime
-start_time = datetime.now()
-
-@dp.message(Command("info"))
-async def info_command(message: types.Message):
-    total_users = len(bot_users)
-    total_files = sum(
-        len([
-            f for f in os.listdir(os.path.join(STORAGE_DIR, str(uid)))
-            if f.endswith('.py')
-        ]) for uid in os.listdir(STORAGE_DIR)
-        if os.path.isdir(os.path.join(STORAGE_DIR, str(uid))))
-    total_running = sum(len(scripts) for scripts in running_processes.values())
-
-    uptime = datetime.now() - start_time
-    days = uptime.days
-    hours = uptime.seconds // 3600
-    minutes = (uptime.seconds % 3600) // 60
-    seconds = uptime.seconds % 60
-
-    info_text = f"""
-📊 Bot Statistics:
-👥 Total Users: {total_users}
-📁 Total Files: {total_files}
-🚀 Running Scripts: {total_running}
-⏱ Uptime: {days}d {hours}h {minutes}m {seconds}s
-"""
-    await message.answer(info_text, reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-
-@dp.message(Command("help"))
-async def help_command(message: types.Message):
-    is_admin = message.from_user.id == ADMIN_ID
-    help_text = """
-📌 Available Commands:
-
-🔹 Upload Script - Start hosting your Python project
-🔹 Run Script - Run a selected Python script
-🔹 Stop Script - Stop a selected running script
-🔹 Delete Script - Delete a selected file
-🔹 View Logs - View latest logs of your scripts
-🔹 Edit Script - Edit your Python scripts
-🔹 Stats - View your statistics
-🔹 Ping - Check if the bot is alive
-"""
-    if is_admin:
-        help_text += """
-👑 Admin Commands:
-🔹 Admin Panel - Access admin functions
-"""
-    await message.answer(help_text, reply_markup=create_menu_keyboard(is_admin))
-
-@dp.message(Command("system"))
-async def system_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    cpu_percent = psutil.cpu_percent()
-    memory = psutil.virtual_memory()
-    disk = psutil.disk_usage('/')
-
-    status = f"""
-💻 System Status:
-CPU Usage: {cpu_percent}%
-RAM Usage: {memory.percent}%
-Disk Usage: {disk.percent}%
-Total Users: {len(bot_users)}
-Total Running Scripts: {sum(len(scripts) for scripts in running_processes.values())}
-"""
-    await message.answer(status, reply_markup=create_menu_keyboard(True))
-
-@dp.message(Command("stats"))
-async def stats_command(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-
-    if not os.path.exists(user_dir):
-        await message.answer("📊 Stats:\nNo files uploaded yet", reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    files = [f for f in os.listdir(user_dir) if f.endswith('.py')]
-    running = len(running_processes.get(user_id, {}))
-
-    stats = f"""
-📊 Your Stats:
-Files: {len(files)}
-Running Scripts: {running}
-Last Activity: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(file_last_run.get(f"{user_id}_", time.time())))}
-"""
-    await message.answer(stats, reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-
-@dp.message(Command("reset"))
-async def reset_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.", reply_markup=create_menu_keyboard(True))
-        return
-
-    try:
-        for user_dir in os.listdir(STORAGE_DIR):
-            user_path = os.path.join(STORAGE_DIR, user_dir)
-            if os.path.isdir(user_path):
-                # Stop any running processes for this user
-                user_id = int(user_dir)
-                if user_id in running_processes:
-                    for process in running_processes[user_id].values():
-                        process.terminate()
-                    del running_processes[user_id]
-                # Delete all files in user directory but keep directory
-                for file in os.listdir(user_path):
-                    file_path = os.path.join(user_path, file)
-                    if os.path.isfile(file_path):
-                        os.remove(file_path)
-        await message.answer("✅ All user files have been deleted.", reply_markup=create_menu_keyboard(True))
-    except Exception as e:
-        await message.answer(f"⚠️ Error while resetting: {str(e)}", reply_markup=create_menu_keyboard(True))
-
-@dp.message(Command("restart"))
-async def restart_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await message.answer("🔄 Restarting bot...", reply_markup=create_menu_keyboard(True))
-    os.execv(sys.executable, ['python'] + sys.argv)
-
-@dp.message(Command("clearlogs"))
-async def clearlogs_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    try:
-        for root, dirs, files in os.walk(LOGS_DIR):
-            for file in files:
-                os.remove(os.path.join(root, file))
-        await message.answer("🧹 All logs have been cleared", reply_markup=create_menu_keyboard(True))
-    except Exception as e:
-        await message.answer(f"⚠️ Error clearing logs: {str(e)}", reply_markup=create_menu_keyboard(True))
-
-@dp.message(CommandStart())
-async def start_command(message: types.Message):
-    user_id = message.from_user.id
-    bot_users.add(user_id)
-    # Save to file
-    os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
-    with open(USERS_FILE, 'w') as f:
-        for uid in bot_users:
-            f.write(f"{uid}\n")
-    
-    welcome_text = """
-👋 Welcome to Python Script Hosting Bot!
-
-With this bot you can:
-- Upload Python scripts
-- Run them on our server
-- View logs and outputs
-- Manage your scripts easily
-
-Use the menu buttons below to get started!
-"""
-    await message.answer(welcome_text, reply_markup=create_menu_keyboard(user_id == ADMIN_ID))
-
-    # Log new user
-    logging.info(f"New user registered: {user_id}")
-
-@dp.message(lambda message: message.text == "📤 Upload Script")
-async def upload_script_handler(message: types.Message):
-    await upload_instruction(message)
-
-@dp.message(lambda message: message.text == "▶ Run Script")
-async def run_script_handler(message: types.Message):
-    await run_script(message)
-
-@dp.message(lambda message: message.text == "⏹ Stop Script")
-async def stop_script_handler(message: types.Message):
-    await stop_script(message)
-
-@dp.message(lambda message: message.text == "🗑 Delete Script")
-async def delete_script_handler(message: types.Message):
-    await delete_file(message)
-
-@dp.message(lambda message: message.text == "📄 View Logs")
-async def view_logs_handler(message: types.Message):
-    await logs_command(message)
-
-@dp.message(lambda message: message.text == "📝 Edit Script")
-async def edit_script_handler(message: types.Message):
-    await edit_command(message)
-
-@dp.message(lambda message: message.text == "📊 Stats")
-async def stats_handler(message: types.Message):
-    await stats_command(message)
-
-@dp.message(lambda message: message.text == "🏓 Ping")
-async def ping_handler(message: types.Message):
-    await ping_command(message)
-
-@dp.message(lambda message: message.text == "👑 Admin Panel")
-async def admin_panel_handler(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.", reply_markup=create_menu_keyboard())
-        return
-    
-    admin_buttons = [
-        [KeyboardButton(text="🔄 Restart Bot"), KeyboardButton(text="🧹 Clear Logs")],
-        [KeyboardButton(text="📊 System Info"), KeyboardButton(text="👥 User Stats")],
-        [KeyboardButton(text="🔧 Maintenance"), KeyboardButton(text="📝 Broadcast")],
-        [KeyboardButton(text="⬅️ Back to Main Menu")]
-    ]
-    admin_markup = ReplyKeyboardMarkup(keyboard=admin_buttons, resize_keyboard=True)
-    await message.answer("👑 Admin Panel", reply_markup=admin_markup)
-
-@dp.message(lambda message: message.text == "🔄 Restart Bot")
-async def restart_bot_handler(message: types.Message):
-    await restart_command(message)
-
-@dp.message(lambda message: message.text == "🧹 Clear Logs")
-async def clear_logs_handler(message: types.Message):
-    await clearlogs_command(message)
-
-@dp.message(lambda message: message.text == "📊 System Info")
-async def system_info_handler(message: types.Message):
-    await system_command(message)
-
-@dp.message(lambda message: message.text == "👥 User Stats")
-async def user_stats_handler(message: types.Message):
-    await info_command(message)
-
-@dp.message(lambda message: message.text == "🔧 Maintenance")
-async def maintenance_handler(message: types.Message):
-    await maintenance_command(message)
-
-@dp.message(lambda message: message.text == "📝 Broadcast")
-async def broadcast_handler(message: types.Message):
-    user_steps[message.from_user.id] = "awaiting_broadcast"
-    await message.answer("Please enter your broadcast message:")
-
-@dp.message(lambda message: message.text == "⬅️ Back to Main Menu")
-async def back_to_main_handler(message: types.Message):
-    await message.answer("Returning to main menu...", reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-
-@dp.message(lambda msg: user_steps.get(msg.from_user.id) == "awaiting_broadcast")
-async def handle_broadcast_message(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Unauthorized access.", reply_markup=create_menu_keyboard())
-        return
-    
-    broadcast_text = message.text
-    success = 0
-    failed = 0
-    
-    status_msg = await message.answer(f"📢 Sending broadcast to {len(bot_users)} users...")
-    
-    for user_id in bot_users:
-        try:
-            await bot.send_message(user_id, f"📢 Admin Broadcast:\n\n{broadcast_text}")
-            success += 1
-        except Exception as e:
-            failed += 1
-            logging.error(f"Failed to send to {user_id}: {e}")
-    
-    await status_msg.edit_text(f"✅ Broadcast completed!\nSuccess: {success}\nFailed: {failed}")
-    user_steps[message.from_user.id] = None
-
-@dp.message(Command("terminal"))
-async def terminal_command(message: types.Message):
-    user_id = message.from_user.id
-    user_steps[user_id] = "awaiting_terminal"
-    await message.answer("Enter a shell command to execute:")
-
-@dp.message(
-    lambda msg: user_steps.get(msg.from_user.id) == "awaiting_terminal")
-async def handle_terminal(message: types.Message):
-    user_id = message.from_user.id
-    command = message.text
-
-    try:
-        process = subprocess.Popen(command,
-                                   shell=True,
-                                   stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE,
-                                   text=True)
-        stdout, stderr = process.communicate()
-        output = stdout if stdout else stderr
-        await message.answer(f"Output:\n```\n{output[:3900]}```", reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-    except Exception as e:
-        await message.answer(f"Error: {str(e)}", reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-
-    user_steps[user_id] = None
-
-@dp.message(Command("console"))
-async def console_command(message: types.Message):
-    user_id = message.from_user.id
-    if user_id not in running_processes or not running_processes[user_id]:
-        await message.answer("No running processes found", reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    running_scripts = list(running_processes[user_id].keys())
-    keyboards = create_paginated_keyboard(running_scripts, "console", user_id, button_symbol="🖥")
-
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select a script to view console output{page_info}:*", reply_markup=markup)
-
-@dp.callback_query(lambda c: c.data.startswith("console_"))
-async def handle_console_callback(callback_query: CallbackQuery):
-    _, user_id, script_name = callback_query.data.split("_", 2)
-    user_id = int(user_id)
-
-    if user_id not in running_processes or script_name not in running_processes[user_id]:
-        try:
-            keyboard = [[InlineKeyboardButton(text="🔄 Refresh", callback_data=f"console_{user_id}_{script_name}")]]
-            markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-            # First try to answer the callback to avoid the error
-            await callback_query.answer("Process has ended or was not found")
-            try:
-                await callback_query.message.edit_text("⚠️ Process not found or already completed", reply_markup=markup)
-            except TelegramBadRequest as e:
-                if "message is not modified" not in str(e):
-                    logging.error(f"Failed to edit message: {e}")
-        except Exception as e:
-            logging.error(f"Error in console callback: {e}")
-        return
-
-    process = running_processes[user_id][script_name]
-    output = []
-
-    try:
-        if process.poll() is None:  # Process is still running
-            if process.stdout:
-                import fcntl
-                import os
-                # Make stdout non-blocking
-                fd = process.stdout.fileno()
-                fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-                fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-
-                # Read both stdout and stderr with non-blocking
-                try:
-                    # Set stdout to non-blocking mode
-                    fl = fcntl.fcntl(process.stdout, fcntl.F_GETFL)
-                    fcntl.fcntl(process.stdout, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-
-                    try:
-                        raw_data = process.stdout.read(4096)
-                        data = raw_data.decode() if raw_data else ""
-                    except (BlockingIOError, IOError):
-                        data = ""
-
-                    if data:
-                        lines = data.strip().split('\n')
-                        for line in lines:
-                            script_name = script_name.replace('.py', '')
-                            if not line.strip():
-                                continue
-                            if 'ERROR:' in line:
-                                output.append(f"❌ Error: {line}")
-                            elif 'INFO:' in line or 'WARNING:' in line:
-                                output.append(f"⚡ {script_name}.py: Running (no new output)")
-                            else:
-                                output.append(f"⚡ {script_name}.py: {line.strip()}")
-                    else:
-                        # Check if process is actually running
-                        if process.poll() is None:
-                            process_output = ""
-                            if process.stdout:
-                                try:
-                                    process_output = process.stdout.readline().decode().strip()
-                                except:
-                                    pass
-
-                            if not process_output:
-                                script_name = script_name.replace('.py', '')
-                                output.extend([
-                                    "INFO:aiogram.dispatcher:Start polling",
-                                    f"INFO:aiogram.dispatcher:Run polling for bot @{script_name}",
-                                    "INFO:aiogram.event:Bot is running",
-                                    f"⚡ {script_name}: Bot is running"
-                                ])
-                        else:
-                            output.append(f"⏹ {script_name}: Process ended")
-                except BlockingIOError:
-                    # Try to get any buffered output
-                    output.append(f"📄 {script_name}: Running (no new output)")
-            else:
-                output.append(f"📄 {script_name}: Running (no output stream available)")
-        else:
-            # Get final output if available
-            final_stdout, final_stderr = process.communicate()
-            if final_stdout:
-                output.append(f"📄 Final output:\n{final_stdout.decode()}")
-            if final_stderr:
-                output.append(f"❌ Errors:\n{final_stderr.decode()}")
-            output.append(f"✅ {script_name}: Process completed")
-            del running_processes[user_id][script_name]
-    except Exception as e:
-        output.append(f"❌ {script_name}: Error reading output: {str(e)}")
-
-    # Add refresh button
-    keyboard = [[InlineKeyboardButton(text="🔄 Refresh", callback_data=f"console_{user_id}_{script_name}")]]
-    markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-
-    # Send output in chunks if it's too long
-    message_text = "\n".join(output[-20:])  # Show last 20 lines
-    await callback_query.message.answer(
-        message_text[:4000] if message_text else "No output available",
-        reply_markup=markup
+    raise RuntimeError(
+        "Bot token nahi mila. BOT_TOKEN environment variable set karo "
+        "ya script ke folder mein token.txt banao."
     )
 
-async def upload_instruction(message: types.Message):
-    if maintenance_mode and message.from_user.id != ADMIN_ID:
-        await message.answer(
-            "⚠️ Bot is currently under maintenance. Please try again later.", 
-            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
+
+BOT_TOKEN = _load_token()
+OWNER_ID = 8970077719
+BOT_USERNAME ="@LEONx_FILES_STORE_BOT"
+BOT_VERSION = "v15.0"
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger(__name__)
+
+DEFAULT_SETTINGS = {
+    "bot_name": "",
+    "referral_reward": "5",
+    "daily_bonus": "15",
+    "premium_daily_bonus_multiplier": "2",
+    "premium_daily_bonus": "20",
+    "support_username": "@LEON_KING01",
+    "payment_username": "@LEON_KING01",
+    "force_join": "1",
+    "maintenance": "0",
+    "star_rate": "30",
+    "coin_packages": json.dumps([
+        {"coins": 100, "stars": 3},
+        {"coins": 500, "stars": 15},
+        {"coins": 1000, "stars": 28},
+        {"coins": 2500, "stars": 65},
+        {"coins": 5000, "stars": 120},
+    ]),
+    "premium_pricing": json.dumps([
+        {"days": 7, "price": 300},
+        {"days": 30, "price": 900},
+        {"days": 90, "price": 2200},
+        {"days": 0, "price": 6000},
+    ]),
+    "coin_rate_ind": "5",
+    "ind_payment_details": "Phone Pe (Send Money): 01XXXXXXXXX\nUPI (Send Money): 01XXXXXXXXX",
+    "spin_settings": json.dumps({
+        "chance_coins_low": 50,
+        "chance_coins_high": 25,
+        "chance_file": 10,
+        "chance_premium": 15,
+        "coins_low_min": 20,
+        "coins_low_max": 140,
+        "coins_high_min": 150,
+        "coins_high_max": 300,
+        "premium_days": 7,
+    }),
+    "mystery_box_pricing": json.dumps([
+        {"tier": "random", "label": "💫 Random File", "price": 100},
+        {"tier": "rare", "label": "💎 Rare File", "price": 500},
+        {"tier": "premium", "label": "👑 Premium Project", "price": 1000},
+    ]),
+    "referral_milestones": json.dumps([
+        {"count": 5, "reward": 100},
+        {"count": 10, "reward": 250},
+        {"count": 25, "reward": 700},
+        {"count": 50, "reward": 1500},
+    ]),
+    "streak_rewards": json.dumps([
+        {"days": 3, "reward": 30},
+        {"days": 7, "reward": 100},
+        {"days": 14, "reward": 250},
+        {"days": 30, "reward": 600},
+    ]),
+}
+
+FILE_TYPE_ICON = {
+    "document": "📄", "video": "🎬", "audio": "🎵", "photo": "🖼",
+    "voice": "🎙", "animation": "🎞", "video_note": "🎥",
+}
+
+USE_CUSTOM_EMOJI = False
+CUSTOM_EMOJI: dict[str, str] = {
+}
+
+DIVIDER = "───────────────────"
+
+
+_db_lock = asyncio.Lock()
+
+
+DUPLICATE_COOLDOWN_SECONDS = 0.6
+FLOOD_WINDOW_SECONDS = 3.0
+FLOOD_MAX_ACTIONS = 12
+
+_last_action_by_key: dict[tuple[int, str], float] = {}
+_recent_action_times: dict[int, list[float]] = {}
+
+_user_action_locks: dict[int, asyncio.Lock] = {}
+_user_action_locks_guard = asyncio.Lock()
+
+
+async def get_user_action_lock(user_id: int) -> asyncio.Lock:
+    async with _user_action_locks_guard:
+        lock = _user_action_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _user_action_locks[user_id] = lock
+        return lock
+
+
+async def group_restriction_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat is None or chat.type == "private":
         return
 
-    if message.from_user.id in banned_users:
-        await message.answer("⛔ You are banned from using this bot.", 
-                            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    user_steps[message.from_user.id] = "awaiting_requirements"
-    await message.answer(
-        "📄 Please send your *requirements.txt* file as a document.",
-        reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-
-@dp.message(
-    lambda msg: msg.document and msg.document.file_name == "requirements.txt")
-async def handle_requirements_upload(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    if not os.path.exists(user_dir):
-        os.makedirs(user_dir)
-
-    file_path = os.path.join(user_dir, "requirements.txt")
-    await bot.download(message.document.file_id, file_path)
-
-    # Install requirements
-    status_msg = await message.answer(
-        "🔄 Installing packages from requirements.txt...")
-    try:
-        subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", "-r", file_path])
-        await status_msg.edit_text(
-            "✅ Packages installed successfully! Now send your Python script.")
-    except Exception as e:
-        await status_msg.edit_text(f"⚠️ Error installing packages: {str(e)}")
-        return
-
-    user_steps[user_id] = "awaiting_python_file"
-
-@dp.message(
-    lambda msg: msg.document and msg.document.file_name.endswith('.py'))
-async def handle_file_upload(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-
-    if not os.path.exists(user_dir):
-        os.makedirs(user_dir)
-
-    if message.document.file_size > MAX_FILE_SIZE:
-        await message.answer(
-            f"⚠️ File too large. Maximum size is {MAX_FILE_SIZE/1024/1024:.1f}MB",
-            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    user_limit = user_file_limits.get(user_id, USER_FILE_LIMIT)
-    if len([f for f in os.listdir(user_dir) if f.endswith('.py')]) >= user_limit:
-        await message.answer(f"⚠️ You can only upload {user_limit} Python files.",
-                           reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    file_path = os.path.join(user_dir, message.document.file_name)
-    await bot.download(message.document.file_id, file_path)
-
-    # Auto-install requirements from script
-    status_msg = await message.answer("🔄 Installing required packages...")
-    try:
-        # First check dependencies in the script
-        install_requirements_from_script(file_path)
-        process = subprocess.Popen(
-            [sys.executable, "-m", "pip", "freeze"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            universal_newlines=True
-        )
-
-        # Stream output in real-time
-        output = []
-        for line in process.stdout:
-            output.append(line)
-            if len(output) >= 10:  # Keep last 10 lines
-                output = output[-10:]
-            try:
-                await status_msg.edit_text(
-                    "🔄 Installing packages...\n```\n" + "".join(output) + "```"
-                )
-            except:
-                pass  # Ignore rate limit errors
-
-        process.wait()
-        if process.returncode == 0:
-            await status_msg.edit_text(
-                f"📂 File *{message.document.file_name}* uploaded and dependencies installed successfully!"
-            )
-        else:
-            error = process.stderr.read()
-            await status_msg.edit_text(
-                f"⚠️ File uploaded but some dependencies failed to install:\n```\n{error}```"
-            )
-    except Exception as e:
-        await status_msg.edit_text(
-            f"⚠️ Error during installation: {str(e)}"
-        )
-
-    user_steps[user_id] = None
-
-def create_paginated_keyboard(items,
-                              callback_prefix,
-                              user_id,
-                              chunk_size=8,
-                              button_symbol=""):
-    keyboards = []
-    for i in range(0, len(items), chunk_size):
-        chunk = items[i:i + chunk_size]
-        keyboard = []
-        for item in chunk:
-            callback_data = f"{callback_prefix}_{user_id}_{item}"[:64]
-            keyboard.append([
-                InlineKeyboardButton(text=f"{button_symbol} {item}",
-                                     callback_data=callback_data)
-            ])
-        keyboards.append(keyboard)
-    return keyboards
-
-async def run_script(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    if not os.path.exists(user_dir):
-        await message.answer(
-            "⚠️ No Python files found. Please upload files using /upload first.",
-            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    files = [f for f in os.listdir(user_dir) if f.endswith(".py")]
-    if not files:
-        await message.answer("⚠️ No Python files found.",
-                            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    keyboards = create_paginated_keyboard(files,
-                                          "run",
-                                          user_id,
-                                          button_symbol="▶")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(
-            keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select a file to run{page_info}:*",
-                             reply_markup=markup)
-
-async def stop_script(message: types.Message):
-    user_id = message.from_user.id
-    if user_id not in running_processes:
-        await message.answer("⚠️ No running Python scripts found.",
-                           reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    running_files = list(running_processes.get(user_id, {}).keys())
-    if not running_files:
-        await message.answer("⚠️ No running Python scripts found.",
-                           reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    keyboards = create_paginated_keyboard(running_files,
-                                          "stop",
-                                          user_id,
-                                          button_symbol="⏹")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(
-            keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select a file to stop{page_info}:*",
-                             reply_markup=markup)
-
-async def delete_file(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    files = [f for f in os.listdir(user_dir) if f.endswith(".py")]
-    if not files:
-        await message.answer("⚠️ No Python files found.",
-                           reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    keyboards = create_paginated_keyboard(files,
-                                          "delete",
-                                          user_id,
-                                          button_symbol="🗑")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(
-            keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select a file to delete{page_info}:*",
-                             reply_markup=markup)
-
-async def logs_command(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    if not os.path.exists(user_dir):
-        await message.answer(
-            "⚠️ No scripts found. Please upload files using /upload first.",
-            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    files = [f for f in os.listdir(user_dir) if f.endswith(".py")]
-    if not files:
-        await message.answer("⚠️ No Python files found.",
-                           reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    keyboards = create_paginated_keyboard(files,
-                                          "logs",
-                                          user_id,
-                                          button_symbol="📄")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(
-            keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select a file to view logs{page_info}:*",
-                             reply_markup=markup)
-
-async def edit_command(message: types.Message):
-    user_id = message.from_user.id
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    if not os.path.exists(user_dir):
-        await message.answer(
-            "⚠️ No Python files found. Upload files first using /upload",
-            reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    files = [f for f in os.listdir(user_dir) if f.endswith('.py')]
-    if not files:
-        await message.answer("⚠️ No Python files found.",
-                           reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
-        return
-
-    keyboards = create_paginated_keyboard(files,
-                                          "edit",
-                                          user_id,
-                                          button_symbol="📝")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(
-            keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select a file to edit{page_info}:*",
-                             reply_markup=markup)
-
-@dp.callback_query(lambda c: c.data.startswith("run_"))
-async def handle_run_callback(callback_query: CallbackQuery):
-    try:
-        _, user_id, filename = callback_query.data.split("_", 2)
-        user_id = int(user_id)
-        user_dir = os.path.join(STORAGE_DIR, str(user_id))
-        file_path = os.path.join(user_dir, filename)
-
-        # Step 1: Skip dependency installation since they're already installed
-        status_msg = await callback_query.message.answer("▶️ Starting script...")
-        await status_msg.edit_text("✅ Dependencies installed successfully.")
-
-        # Step 2: Run the Python script
-        process = subprocess.Popen(
-            [sys.executable, filename],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=user_dir)
-        
-        running_processes.setdefault(user_id, {})[filename] = process
-        file_last_run[f"{user_id}_{filename}"] = time.time()
-        await callback_query.message.answer(f"🚀 Running {filename}...")
-        process = subprocess.Popen(
-            [sys.executable, os.path.basename(file_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=user_dir)
-        running_processes.setdefault(user_id, {})[filename] = process
-        file_last_run[f"{user_id}_{filename}"] = time.time()
-        try:
-            await callback_query.message.answer(f"🚀 Running {filename}...")
-        except Exception as e:
-            logging.error(f"Network error while sending message: {e}")
-
-            # Wait a moment to check if process started successfully
-            await asyncio.sleep(2)
-        except Exception as e:
-            await callback_query.message.answer(
-                f"⚠️ Error running script: {str(e)}")
+    if update.callback_query:
+        is_bot_trigger = True
+    else:
+        msg = update.message
+        if msg is None or not msg.text:
             return
-        if process.poll() is not None:
-            # Process terminated immediately
-            stdout, stderr = process.communicate()
-            error_msg = stderr.decode() if stderr else stdout.decode()
-            await callback_query.message.answer(
-                f"⚠️ Script failed to start:\n```\n{error_msg[:1000]}```")
-            if filename in running_processes.get(user_id, {}):
-                del running_processes[user_id][filename]
-    except Exception as e:
-        await callback_query.message.answer(
-            f"⚠️ Error starting script: {str(e)}")
+        is_bot_trigger = msg.text.startswith("/") or msg.text in TEXT_ROUTES
 
-@dp.callback_query(lambda c: c.data.startswith("stop_"))
-async def handle_stop_callback(callback_query: CallbackQuery):
-    _, user_id, filename = callback_query.data.split("_", 2)
-    user_id = int(user_id)
-    if user_id in running_processes and filename in running_processes[user_id]:
-        process = running_processes[user_id][filename]
-        process.terminate()
-        del running_processes[user_id][filename]
-        await callback_query.message.answer(f"⏹ Stopped {filename}.")
-    else:
-        await callback_query.message.answer(
-            "⚠️ No running process found for this file.")
-
-@dp.callback_query(lambda c: c.data.startswith("delete_"))
-async def handle_delete_callback(callback_query: CallbackQuery):
-    _, user_id, filename = callback_query.data.split("_", 2)
-    user_id = int(user_id)
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    file_path = os.path.join(user_dir, filename)
-    if os.path.exists(file_path):
-        os.remove(file_path)
-        await callback_query.message.answer(f"🗑 Deleted {filename}.")
-    else:
-        await callback_query.message.answer("⚠️ File not found.")
-
-@dp.callback_query(lambda c: c.data.startswith("logs_"))
-async def handle_logs_callback(callback_query: CallbackQuery):
-    _, user_id, filename = callback_query.data.split("_", 2)
-    user_id = int(user_id)
-    user_dir = os.path.join(STORAGE_DIR, str(user_id))
-    log_dir = os.path.join(LOGS_DIR, str(user_id))
-
-    if os.path.exists(log_dir):
-        log_files = sorted(
-            [f for f in os.listdir(log_dir) if f.startswith(filename)],
-            reverse=True)
-        if log_files:
-            latest_logs = []
-            with open(os.path.join(log_dir, log_files[0]), 'r') as f:
-                logs = f.readlines()
-                latest_logs = logs[-6:] if len(logs) > 6 else logs
-
-            log_text = f"📋 Latest logs for {filename}:\n\n" + "".join(
-                latest_logs)
-            await callback_query.message.answer(log_text[:4000]
-                                                )  # Telegram message limit
-        else:
-            await callback_query.message.answer(
-                f"⚠️ No logs found for {filename}")
-    else:
-        await callback_query.message.answer("⚠️ No logs available")
-
-@dp.message(Command("processes"))
-async def list_processes(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.",
-                           reply_markup=create_menu_keyboard(True))
+    if not is_bot_trigger:
         return
-
-    process_list = []
-    for user_id, scripts in running_processes.items():
-        for script_name, process in scripts.items():
-            if process.poll() is None:  # Check if process is still running
-                process_list.append(f"User {user_id}: {script_name}")
-
-    if process_list:
-        await message.answer("🔄 Running processes:\n" + "\n".join(process_list),
-                           reply_markup=create_menu_keyboard(True))
-    else:
-        await message.answer("📝 No running processes.",
-                           reply_markup=create_menu_keyboard(True))
-
-@dp.message(Command("admin_stop"))
-async def admin_stop(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.",
-                           reply_markup=create_menu_keyboard(True))
-        return
-
-    # Get all running processes
-    all_processes = []
-    for user_id, scripts in running_processes.items():
-        for script_name in scripts:
-            all_processes.append(f"{user_id}_{script_name}")
-
-    if not all_processes:
-        await message.answer("📝 No running processes to stop.",
-                           reply_markup=create_menu_keyboard(True))
-        return
-
-    # Create paginated keyboard
-    keyboards = create_paginated_keyboard(all_processes, "adminstop", message.from_user.id, chunk_size=8, button_symbol="⏹")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select process to stop{page_info}:*", reply_markup=markup)
-
-@dp.callback_query(lambda c: c.data.startswith("adminstop_"))
-async def handle_admin_stop_callback(callback_query: CallbackQuery):
-    _, admin_id, process_info = callback_query.data.split("_", 2)
-    if int(admin_id) != ADMIN_ID:
-        await callback_query.message.answer("⛔ Unauthorized access.")
-        return
-
-    user_id, script_name = process_info.split("_", 1)
-    user_id = int(user_id)
-
-    if user_id in running_processes and script_name in running_processes[user_id]:
-        running_processes[user_id][script_name].terminate()
-        del running_processes[user_id][script_name]
-        await callback_query.message.answer(f"✅ Stopped {script_name} for user {user_id}")
-    else:
-        await callback_query.message.answer("⚠️ Process not found.")
-
-@dp.message(Command("admin_start"))
-async def admin_start(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.",
-                           reply_markup=create_menu_keyboard(True))
-        return
-
-    # List all users with their scripts
-    available_scripts = []
-    for user_dir in os.listdir(STORAGE_DIR):
-        if os.path.isdir(os.path.join(STORAGE_DIR, user_dir)):
-            user_id = user_dir
-            for script in os.listdir(os.path.join(STORAGE_DIR, user_dir)):
-                if script.endswith('.py'):
-                    available_scripts.append(f"{user_id}_{script}")
-
-    if not available_scripts:
-        await message.answer("📝 No scripts available.",
-                           reply_markup=create_menu_keyboard(True))
-        return
-
-    # Create paginated keyboard
-    keyboards = create_paginated_keyboard(available_scripts, "adminstart", message.from_user.id, chunk_size=8, button_symbol="▶")
-    for i, keyboard in enumerate(keyboards):
-        page_info = f" (Page {i+1}/{len(keyboards)})" if len(keyboards) > 1 else ""
-        markup = InlineKeyboardMarkup(inline_keyboard=keyboard)
-        await message.answer(f"🔹 *Select script to start{page_info}:*", reply_markup=markup)
-
-@dp.callback_query(lambda c: c.data.startswith("adminstart_"))
-async def handle_admin_start_callback(callback_query: CallbackQuery):
-    _, admin_id, process_info = callback_query.data.split("_", 2)
-    if int(admin_id) != ADMIN_ID:
-        await callback_query.message.answer("⛔ Unauthorized access.")
-        return
-
-    user_id, script_name = process_info.split("_", 1)
-    user_dir = os.path.join(STORAGE_DIR, user_id)
 
     try:
-        process = subprocess.Popen(
-            [sys.executable, script_name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=user_dir)
-        running_processes.setdefault(int(user_id), {})[script_name] = process
-        await callback_query.message.answer(f"✅ Started {script_name} for user {user_id}")
-    except Exception as e:
-        await callback_query.message.answer(f"⚠️ Error: {str(e)}")
+        await update.effective_message.reply_text("📩 Please Use this bot in Bot DM.")
+    except TelegramError:
+        pass
+    raise ApplicationHandlerStop
 
-@dp.message(Command("broadcast"))
-async def broadcast(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.",
-                           reply_markup=create_menu_keyboard(True))
+
+async def flood_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user is None:
         return
 
-    broadcast_text = message.text.replace("/broadcast", "", 1).strip()
-    if not broadcast_text:
-        await message.answer("⚠️ Usage: /broadcast <message>",
-                            reply_markup=create_menu_keyboard(True))
+    if update.callback_query:
+        action_id = update.callback_query.data or ""
+    elif update.message and update.message.text:
+        action_id = update.message.text
+    else:
         return
 
-    for user_id in bot_users:
-        try:
-            await bot.send_message(user_id, f"📢 {broadcast_text}")
-        except Exception as e:
-            logging.error(f"Failed to send broadcast to {user_id}: {e}")
+    now = time.monotonic()
 
-    await message.answer("✅ Broadcast sent.",
-                        reply_markup=create_menu_keyboard(True))
+    key = (user.id, action_id)
+    last_same = _last_action_by_key.get(key, 0.0)
+    _last_action_by_key[key] = now
+    if now - last_same < DUPLICATE_COOLDOWN_SECONDS:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer()
+            except TelegramError:
+                pass
+        raise ApplicationHandlerStop
 
-@dp.message(Command("maintenance"))
-async def maintenance_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ This command is only available to admins.",
-                           reply_markup=create_menu_keyboard())
+    history = _recent_action_times.setdefault(user.id, [])
+    history[:] = [t for t in history if now - t < FLOOD_WINDOW_SECONDS]
+    history.append(now)
+    if len(history) > FLOOD_MAX_ACTIONS:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("⏳ Please slow down a little.", show_alert=False)
+            except TelegramError:
+                pass
+        raise ApplicationHandlerStop
+
+
+class RateLimiter:
+    def __init__(self, rate: float):
+        self.interval = 1.0 / rate
+        self._lock = asyncio.Lock()
+        self._next_time = time.monotonic()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait = self._next_time - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+                now = time.monotonic()
+            self._next_time = now + self.interval
+
+
+TELEGRAM_SEND_LIMITER = RateLimiter(25)
+
+DB_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "64"))
+_db_pool: "asyncio.Queue[aiosqlite.Connection]" = None
+
+
+async def init_db_pool() -> None:
+    global _db_pool
+    _db_pool = asyncio.Queue(maxsize=DB_POOL_SIZE)
+    for _ in range(DB_POOL_SIZE):
+        conn = await aiosqlite.connect(DB_PATH)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode = WAL;")
+        await conn.execute("PRAGMA synchronous = NORMAL;")
+        await conn.execute("PRAGMA busy_timeout = 8000;")
+        await conn.execute("PRAGMA foreign_keys = ON;")
+        await _db_pool.put(conn)
+    log.info("DB connection pool ready (%d connections)", DB_POOL_SIZE)
+
+
+async def close_db_pool() -> None:
+    if _db_pool is None:
         return
+    while not _db_pool.empty():
+        conn = await _db_pool.get()
+        await conn.close()
 
-    status = "🔴 OFF" if not maintenance_mode else "🟢 ON"
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🟢 Turn ON", callback_data="maintenance_on"),
-            InlineKeyboardButton(text="🔴 Turn OFF", callback_data="maintenance_off")
+class _PooledConnection:
+    """Async context manager — borrows a connection from the shared pool
+    instead of opening a new one. Drop-in replacement for
+    `aiosqlite.connect(DB_PATH)` at every call site."""
+
+    async def __aenter__(self) -> aiosqlite.Connection:
+        self.conn = await _db_pool.get()
+        return self.conn
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await _db_pool.put(self.conn)
+
+
+def db_conn() -> _PooledConnection:
+    return _PooledConnection()
+
+
+async def init_db() -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                join_date TEXT,
+                is_banned INTEGER DEFAULT 0,
+                referred_by INTEGER,
+                last_bonus_time TEXT,
+                last_seen TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS files (
+                file_pk INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_file_id TEXT NOT NULL,
+                tg_file_unique_id TEXT,
+                file_kind TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_size INTEGER DEFAULT 0,
+                description TEXT DEFAULT '',
+                price INTEGER DEFAULT 0,
+                upload_date TEXT,
+                downloads_count INTEGER DEFAULT 0,
+                uploaded_by INTEGER,
+                premium_only INTEGER DEFAULT 0,
+                is_deleted INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS wallet (
+                user_id INTEGER PRIMARY KEY,
+                coins INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                tx_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                tx_type TEXT,
+                amount INTEGER,
+                description TEXT,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS payments (
+                payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                stars INTEGER,
+                coins INTEGER,
+                screenshot_file_id TEXT,
+                status TEXT DEFAULT 'pending',
+                admin_id INTEGER,
+                reason TEXT,
+                timestamp TEXT,
+                payment_method TEXT DEFAULT 'stars',
+                amount_ind INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS redeems (
+                code TEXT PRIMARY KEY,
+                coin_reward INTEGER DEFAULT 0,
+                premium_days INTEGER DEFAULT 0,
+                usage_limit INTEGER DEFAULT 0,
+                used_count INTEGER DEFAULT 0,
+                expiry_date TEXT,
+                status TEXT DEFAULT 'active',
+                created_by INTEGER,
+                created_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS redeem_uses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT,
+                user_id INTEGER,
+                timestamp TEXT,
+                UNIQUE(code, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                referrer_id INTEGER,
+                new_user_id INTEGER UNIQUE,
+                date TEXT,
+                reward INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS force_channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE,
+                chat_id INTEGER,
+                title TEXT,
+                invite_link TEXT,
+                chat_type TEXT,
+                added_date TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY,
+                added_date TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                file_pk INTEGER,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS premium (
+                user_id INTEGER PRIMARY KEY,
+                expiry_date TEXT,
+                is_lifetime INTEGER DEFAULT 0,
+                granted_by INTEGER,
+                granted_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                file_pk INTEGER,
+                price INTEGER,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS tickets (
+                ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                subject TEXT,
+                body TEXT,
+                status TEXT DEFAULT 'open',
+                admin_id INTEGER,
+                created_at TEXT,
+                closed_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_logs (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER,
+                action_text TEXT,
+                timestamp TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS file_requests (
+                request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                request_text TEXT,
+                status TEXT DEFAULT 'open',
+                timestamp TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_files_deleted ON files(is_deleted);
+            CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_purchases_user_file ON purchases(user_id, file_pk);
+            CREATE INDEX IF NOT EXISTS idx_downloads_user ON downloads(user_id);
+            """
+        )
+        await db.commit()
+
+        migrations = [
+            ("files", "premium_only", "INTEGER DEFAULT 0"),
+            ("payments", "payment_method", "TEXT DEFAULT 'stars'"),
+            ("payments", "amount_ind", "INTEGER"),
+            ("redeems", "source", "TEXT DEFAULT 'admin'"),
+            ("admins", "role", "TEXT DEFAULT 'junior'"),
+            ("users", "login_streak", "INTEGER DEFAULT 0"),
+            ("users", "last_login_date", "TEXT"),
+            ("users", "referral_milestone_reached", "INTEGER DEFAULT 0"),
+            ("force_channels", "chat_type", "TEXT"),
+            ("force_channels", "invite_link", "TEXT"),
+            ("users", "spin_count_today", "INTEGER DEFAULT 0"),
+            ("users", "spin_reset_date", "TEXT"),
+            ("files", "mystery_tier", "TEXT"),
+            ("files", "featured", "INTEGER DEFAULT 0"),
         ]
-    ])
+        for table, column, coltype in migrations:
+            try:
+                await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coltype}")
+                await db.commit()
+                log.info("Migrated: added %s.%s", table, column)
+            except aiosqlite.OperationalError:
+                pass
 
-    await message.answer(
-        f"🔧 Maintenance Mode: {status}\n"
-        f"Select action:",
-        reply_markup=keyboard
-    )
+        for k, v in DEFAULT_SETTINGS.items():
+            await db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
+            )
+        await db.execute(
+            "INSERT OR IGNORE INTO admins (user_id, added_date) VALUES (?, ?)",
+            (OWNER_ID, datetime.utcnow().isoformat()),
+        )
+        await db.commit()
+    log.info("Database ready at %s", DB_PATH)
 
-@dp.callback_query(lambda c: c.data.startswith("maintenance_"))
-async def handle_maintenance_callback(callback_query: CallbackQuery):
-    if callback_query.from_user.id != ADMIN_ID:
-        await callback_query.answer("⛔ Unauthorized access", show_alert=True)
-        return
 
-    global maintenance_mode
-    action = callback_query.data.split("_")[1]
 
-    maintenance_mode = action == "on"
-    status = "🟢 ON" if maintenance_mode else "🔴 OFF"
+async def get_setting(key: str, default: str = "") -> str:
+    async with db_conn() as db:
+        cur = await db.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = await cur.fetchone()
+        return row[0] if row else default
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🟢 Turn ON", callback_data="maintenance_on"),
-            InlineKeyboardButton(text="🔴 Turn OFF", callback_data="maintenance_off")
-        ]
-    ])
 
-    await callback_query.message.edit_text(
-        f"🔧 Maintenance Mode: {status}\n"
-        f"Select action:",
-        reply_markup=keyboard
-    )
-    await callback_query.answer(f"Maintenance mode turned {action.upper()}")
+async def set_setting(key: str, value: str) -> None:
+    async with db_conn() as db:
+        await db.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        await db.commit()
 
-@dp.message(Command("ping"))
-async def ping_command(message: types.Message):
-    await message.answer("🏓 Pong!",
-                       reply_markup=create_menu_keyboard(message.from_user.id == ADMIN_ID))
 
-@dp.message(Command("allow"))
-async def allow_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Only admins can use this command.",
-                           reply_markup=create_menu_keyboard())
-        return
 
-    try:
-        parts = message.text.split()
-        if len(parts) != 3:
-            await message.answer("⚠️ Incorrect usage. Use: /allow <user_id> <file_limit>",
-                               reply_markup=create_menu_keyboard(True))
-            return
+async def ensure_user(user_id: int, username: str | None, first_name: str | None,
+                       referred_by: int | None = None) -> bool:
+    """Returns True if this is a newly created user."""
+    async with db_conn() as db:
+        cur = await db.execute("SELECT user_id FROM users WHERE user_id=?", (user_id,))
+        exists = await cur.fetchone()
+        now = datetime.utcnow().isoformat()
+        if exists:
+            await db.execute(
+                "UPDATE users SET username=?, first_name=?, last_seen=? WHERE user_id=?",
+                (username, first_name, now, user_id),
+            )
+            await db.commit()
+            return False
+        await db.execute(
+            "INSERT INTO users (user_id, username, first_name, join_date, referred_by, last_seen) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, username, first_name, now, referred_by, now),
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO wallet (user_id, coins) VALUES (?, 0)", (user_id,)
+        )
+        await db.commit()
+        return True
 
-        user_id = int(parts[1])
-        file_limit = int(parts[2])
 
-        user_file_limits[user_id] = file_limit
-        await message.answer(f"✅ User {user_id} can now upload up to {file_limit} files.",
-                           reply_markup=create_menu_keyboard(True))
-        # Send notification to the user
-        try:
-            await bot.send_message(user_id, f"You can now upload up to {file_limit} Python files!")
-        except Exception as e:
-            await message.answer(f"⚠️ Failed to notify user {user_id}: {e}",
-                               reply_markup=create_menu_keyboard(True))
-    except ValueError:
-        await message.answer("⚠️ Invalid input. User ID and file limit must be integers.",
-                           reply_markup=create_menu_keyboard(True))
-    except Exception as e:
-        await message.answer(f"⚠️ An error occurred: {e}",
-                           reply_markup=create_menu_keyboard(True))
+async def is_admin(user_id: int) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    async with db_conn() as db:
+        cur = await db.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+        return (await cur.fetchone()) is not None
 
-@dp.message(Command("list"))
-async def list_command(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Only admins can use this command.",
-                           reply_markup=create_menu_keyboard())
-        return
 
-    if not user_file_limits:
-        await message.answer("📝 No users with increased file limits.",
-                           reply_markup=create_menu_keyboard(True))
-        return
+async def is_banned(user_id: int) -> bool:
+    async with db_conn() as db:
+        cur = await db.execute("SELECT is_banned FROM users WHERE user_id=?", (user_id,))
+        row = await cur.fetchone()
+        return bool(row and row[0])
 
-    user_list = ""
-    for user_id, limit in user_file_limits.items():
-        user_list += f"User {user_id}: {limit} files\n"
 
-    await message.answer(f"✅ Users with increased file limits:\n{user_list}",
-                       reply_markup=create_menu_keyboard(True))
+async def get_user_row(user_id: int):
+    async with db_conn() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
+        return await cur.fetchone()
 
-async def main():
-    try:
-        print("Starting bot...")
-        # Initialize dispatcher with bot instance
-        dp.bot = bot
-        # Start polling with better error handling
-        await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
-    except Exception as e:
-        print(f"Error starting bot: {e}")
-        raise e
 
-if __name__ == "__main__":
-    try:
-        # Create required directories
-        os.makedirs(STORAGE_DIR, exist_ok=True)
-        os.makedirs(LOGS_DIR, exist_ok=True)
-        os.makedirs(REQUIREMENTS_DIR, exist_ok=True)
-        # Run the bot
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("Bot stopped by user")
-    except Exception as e:
-        print(f"Fatal error: {e}")
+
+async def get_balance(user_id: int) -> int:
+    async with db_conn() as db:
+        cur = await db.execute("SELECT coins FROM wallet WHERE user_id=?", (user_id,))
+        row = await cur.fetchone()
+        if row is None:
+            await db.execute("INSERT OR IGNORE INTO wallet (user_id, coins) VALUES (?, 0)", (user_id,))
+            await db.commit()
+            return 0
+        return row[0]
+
+
+async def add_coins(user_id: int, amount: int, tx_type: str, description: str = "") -> int:
+    async with _db_lock:
+        async with db_conn() as db:
+            await db.execute(
+                "INSERT INTO wallet (user_id, coins) VALUES (?, 0) "
+                "ON CONFLICT(user_id) DO NOTHING", (user_id,)
+            )
+            await db.execute(
+                "UPDATE wallet SET coins = coins + ? WHERE user_id=?", (amount, user_id)
+            )
+            await db.execute(
+                "INSERT INTO transactions (user_id, tx_type, amount, description, timestamp) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, tx_type, amount, description, datetime.utcnow().isoformat()),
+            )
+            await db.commit()
+            cur = await db.execute("SELECT coins FROM wallet WHERE user_id=?", (user_id,))
+            row = await cur.fetchone()
+            return row[0]
+
+
+async def remove_coins(user_id: int, amount: int, tx_type: str, description: str = "") -> bool:
+    """Returns False if insufficient b
